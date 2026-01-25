@@ -79,6 +79,89 @@ impl FmSketch {
             self.mask = mask;
         }
     }
+
+    /// Returns the approximate number of distinct values (NDV).
+    ///
+    /// This is the estimator used by the existing TiDB-compatible sketch:
+    /// `2^level * |hash_set|`, where `level` is encoded by `mask`.
+    pub fn estimate_ndv(&self) -> u64 {
+        // `mask` is `(1 << level) - 1`, so `mask + 1` is `1 << level`.
+        let multiplier = self.mask.checked_add(1).unwrap_or(u64::MAX);
+        multiplier.saturating_mul(self.hash_set.len() as u64)
+    }
+}
+
+/// HyperLogLog (HLL) cardinality estimator.
+///
+/// The implementation uses a 64-bit hash and follows the standard HLL estimator
+/// with small-range correction (linear counting).
+#[derive(Clone)]
+pub struct HyperLogLog {
+    precision: u8,
+    registers: Vec<u8>,
+}
+
+impl HyperLogLog {
+    pub fn new(precision: u8) -> Self {
+        let precision = precision.clamp(4, 18);
+        let m = 1usize << precision;
+        Self {
+            precision,
+            registers: vec![0; m],
+        }
+    }
+
+    pub fn insert(&mut self, bytes: &[u8]) {
+        let hash = murmurhash3_x64_128(bytes, 0).0;
+        self.insert_hash_value(hash);
+    }
+
+    pub fn insert_hash_value(&mut self, hash_val: u64) {
+        // Use the top `precision` bits for the register index.
+        let p = self.precision as u32;
+        let idx = (hash_val >> (64 - p)) as usize;
+        let w = hash_val << p;
+        // rho(w): position of the first 1-bit, starting from MSB, in the remaining
+        // bits.
+        let max_rho = 64 - p + 1;
+        let rho = (w.leading_zeros() + 1).min(max_rho) as u8;
+        let reg = &mut self.registers[idx];
+        if rho > *reg {
+            *reg = rho;
+        }
+    }
+
+    pub fn estimate_ndv(&self) -> u64 {
+        let m = self.registers.len() as f64;
+        let alpha = match self.registers.len() {
+            16 => 0.673,
+            32 => 0.697,
+            64 => 0.709,
+            _ => 0.7213 / (1.0 + 1.079 / m),
+        };
+
+        let mut sum = 0.0f64;
+        let mut zeros = 0usize;
+        for &v in &self.registers {
+            sum += 2f64.powi(-(v as i32));
+            if v == 0 {
+                zeros += 1;
+            }
+        }
+
+        let mut est = alpha * m * m / sum;
+
+        // Small-range correction (linear counting).
+        if est <= 2.5 * m && zeros > 0 {
+            est = m * (m / zeros as f64).ln();
+        }
+
+        if est.is_finite() && est > 0.0 {
+            est.round().min(u64::MAX as f64) as u64
+        } else {
+            0
+        }
+    }
 }
 
 impl From<FmSketch> for tipb::FmSketch {
@@ -150,33 +233,17 @@ mod tests {
         Ok(s)
     }
 
-    impl FmSketch {
-        // ndv returns the approximate number of distinct elements
-        pub fn ndv(&self) -> u64 {
-            // The estimated count of distinct values is 2^r * count, where 'r' is the
-            // maximum number of trailing zeroes observed and 'count' is the number of
-            // unique hashed values. The fundamental idea is that the hash
-            // function maps the input domain onto a logarithmic scale.
-            // This is achieved by hashing the input value and counting the number of
-            // trailing zeroes in the binary representation of the hash value.
-            // So the count of distinct values with 'r' trailing zeroes is n / 2^r, where
-            // 'n' is the number of distinct values. Therefore, the estimated
-            // count of distinct values is 2^r * count = n.
-            (self.mask + 1) * (self.hash_set.len() as u64)
-        }
-    }
-
     // This test was ported from tidb.
     #[test]
     fn test_sketch() {
         let max_size = 1000;
         let data = TestData::default();
         let sample = build_fmsketch(&data.samples, max_size).unwrap();
-        assert_eq!(sample.ndv(), 6232);
+        assert_eq!(sample.estimate_ndv(), 6232);
         let rc = build_fmsketch(&data.rc, max_size).unwrap();
-        assert_eq!(rc.ndv(), 73344);
+        assert_eq!(rc.estimate_ndv(), 73344);
         let pk = build_fmsketch(&data.pk, max_size).unwrap();
-        assert_eq!(pk.ndv(), 100480);
+        assert_eq!(pk.estimate_ndv(), 100480);
 
         let max_size = 2;
         let mut sketch = FmSketch::new(max_size);
@@ -185,5 +252,20 @@ mod tests {
         assert_eq!(sketch.hash_set.len(), max_size);
         sketch.insert_hash_value(4);
         assert_eq!(sketch.hash_set.len(), max_size);
+    }
+
+    #[test]
+    fn test_hyperloglog_basic() {
+        let mut hll = HyperLogLog::new(12);
+        let n = 10_000u64;
+        for i in 0..n {
+            hll.insert(&i.to_le_bytes());
+        }
+        let est = hll.estimate_ndv() as f64;
+        // With 4096 registers, the expected relative error is ~1.6%.
+        // Use a wider bound to keep the test stable.
+        let lower = n as f64 * 0.9;
+        let upper = n as f64 * 1.1;
+        assert!(est >= lower && est <= upper, "est={est}, n={n}");
     }
 }

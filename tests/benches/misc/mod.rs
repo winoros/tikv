@@ -8,6 +8,7 @@ mod coprocessor;
 mod keybuilder;
 mod raftkv;
 mod serialization;
+mod sketch;
 mod storage;
 mod util;
 mod writebatch;

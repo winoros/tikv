@@ -133,6 +133,7 @@ external_storage ={ workspace = true }
 file_system = { workspace = true }
 hyper = { version = "0.14", default-features = false, features = ["runtime"] }
 keys = { workspace = true }
+mur3 = "0.1"
 profiler = { workspace = true }
 rand_xorshift = "0.3"
 resource_metering = { workspace = true }

@@ -7134,6 +7134,7 @@ dependencies = [
  "kvproto",
  "log_wrappers",
  "more-asserts",
+ "mur3",
  "online_config",
  "paste",
  "pd_client",

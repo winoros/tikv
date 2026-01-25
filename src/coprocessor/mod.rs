@@ -32,6 +32,9 @@ mod error;
 mod interceptors;
 pub(crate) mod metrics;
 pub mod readpool_impl;
+#[cfg(any(test, feature = "testexport"))]
+pub mod statistics;
+#[cfg(not(any(test, feature = "testexport")))]
 mod statistics;
 mod tracker;
 
