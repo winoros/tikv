@@ -1,7 +1,9 @@
 // Copyright 2017 TiKV Project Authors. Licensed under Apache-2.0.
 
+use std::hash::Hasher;
+
 use collections::HashSet;
-use mur3::murmurhash3_x64_128;
+use mur3::Hasher128;
 
 /// FMSketch (Flajolet-Martin Sketch) is a probabilistic data structure that
 /// estimates the count of unique elements in a stream. It employs a hash
@@ -40,6 +42,7 @@ pub struct FmSketch {
     max_size: usize,
     /// A set to store unique hashed values.
     hash_set: HashSet<u64>,
+    batch_hashes: Vec<u64>,
 }
 
 impl FmSketch {
@@ -49,12 +52,39 @@ impl FmSketch {
             mask: 0,
             max_size,
             hash_set: HashSet::with_capacity_and_hasher(max_size + 1, Default::default()),
+            batch_hashes: Vec::new(),
         }
     }
 
     pub fn insert(&mut self, bytes: &[u8]) {
-        let hash = murmurhash3_x64_128(bytes, 0).0;
-        self.insert_hash_value(hash);
+        let mut hasher = Hasher128::with_seed(0);
+        hasher.write(bytes);
+        self.insert_hash_value(hasher.finish());
+    }
+
+    /// Inserts a batch of values.
+    ///
+    /// Hash values are computed for the whole batch first, then inserted one by
+    /// one.
+    pub fn insert_batch<T: AsRef<[u8]>>(&mut self, values: &[T]) {
+        let mut hashes = std::mem::take(&mut self.batch_hashes);
+        hashes.reserve(values.len());
+        for v in values {
+            let mut hasher = Hasher128::with_seed(0);
+            hasher.write(v.as_ref());
+            hashes.push(hasher.finish());
+        }
+        for i in 0..hashes.len() {
+            self.insert_hash_value(hashes[i]);
+        }
+        hashes.clear();
+        self.batch_hashes = hashes;
+    }
+
+    pub fn insert_hash_values_batch(&mut self, hash_vals: &[u64]) {
+        for &hash_val in hash_vals {
+            self.insert_hash_value(hash_val);
+        }
     }
 
     pub fn insert_hash_value(&mut self, hash_val: u64) {
@@ -99,6 +129,7 @@ impl FmSketch {
 pub struct HyperLogLog {
     precision: u8,
     registers: Vec<u8>,
+    batch_hashes: Vec<u64>,
 }
 
 impl HyperLogLog {
@@ -108,12 +139,39 @@ impl HyperLogLog {
         Self {
             precision,
             registers: vec![0; m],
+            batch_hashes: Vec::new(),
         }
     }
 
     pub fn insert(&mut self, bytes: &[u8]) {
-        let hash = murmurhash3_x64_128(bytes, 0).0;
-        self.insert_hash_value(hash);
+        let mut hasher = Hasher128::with_seed(0);
+        hasher.write(bytes);
+        self.insert_hash_value(hasher.finish());
+    }
+
+    /// Inserts a batch of values.
+    ///
+    /// Hash values are computed for the whole batch first, then inserted one by
+    /// one.
+    pub fn insert_batch<T: AsRef<[u8]>>(&mut self, values: &[T]) {
+        let mut hashes = std::mem::take(&mut self.batch_hashes);
+        hashes.reserve(values.len());
+        for v in values {
+            let mut hasher = Hasher128::with_seed(0);
+            hasher.write(v.as_ref());
+            hashes.push(hasher.finish());
+        }
+        for i in 0..hashes.len() {
+            self.insert_hash_value(hashes[i]);
+        }
+        hashes.clear();
+        self.batch_hashes = hashes;
+    }
+
+    pub fn insert_hash_values_batch(&mut self, hash_vals: &[u64]) {
+        for &hash_val in hash_vals {
+            self.insert_hash_value(hash_val);
+        }
     }
 
     pub fn insert_hash_value(&mut self, hash_val: u64) {
@@ -185,6 +243,8 @@ mod tests {
 
     use super::*;
 
+    const BATCH_SIZE: usize = 1024;
+
     struct TestData {
         samples: Vec<Datum>,
         rc: Vec<Datum>,
@@ -255,6 +315,25 @@ mod tests {
     }
 
     #[test]
+    fn test_sketch_batch_insert_equivalent() {
+        let max_size = 64;
+        let n = 10_000u64;
+        let keys: Vec<[u8; 8]> = (0..n).map(|i| i.to_le_bytes()).collect();
+
+        let mut fm1 = FmSketch::new(max_size);
+        for k in &keys {
+            fm1.insert(k);
+        }
+
+        let mut fm2 = FmSketch::new(max_size);
+        for chunk in keys.chunks(BATCH_SIZE) {
+            fm2.insert_batch(chunk);
+        }
+
+        assert_eq!(fm1.estimate_ndv(), fm2.estimate_ndv());
+    }
+
+    #[test]
     fn test_hyperloglog_basic() {
         let mut hll = HyperLogLog::new(12);
         let n = 10_000u64;
@@ -267,5 +346,23 @@ mod tests {
         let lower = n as f64 * 0.9;
         let upper = n as f64 * 1.1;
         assert!(est >= lower && est <= upper, "est={est}, n={n}");
+    }
+
+    #[test]
+    fn test_hyperloglog_batch_insert_equivalent() {
+        let n = 10_000u64;
+        let keys: Vec<[u8; 8]> = (0..n).map(|i| i.to_le_bytes()).collect();
+
+        let mut hll1 = HyperLogLog::new(12);
+        for k in &keys {
+            hll1.insert(k);
+        }
+
+        let mut hll2 = HyperLogLog::new(12);
+        for chunk in keys.chunks(BATCH_SIZE) {
+            hll2.insert_batch(chunk);
+        }
+
+        assert_eq!(hll1.estimate_ndv(), hll2.estimate_ndv());
     }
 }
