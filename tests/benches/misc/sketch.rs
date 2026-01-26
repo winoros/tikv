@@ -5,6 +5,7 @@ use std::hash::Hasher;
 use mur3::Hasher128;
 use test::{Bencher, black_box};
 use tikv::coprocessor::statistics::fmsketch::{FmSketch, HyperLogLog};
+use xxhash_rust::xxh64::xxh64;
 
 const N: usize = 1_000_000;
 const BATCH_SIZE: usize = 1024;
@@ -26,6 +27,64 @@ fn gen_hashes() -> Vec<u64> {
 
 fn gen_keys() -> Vec<[u8; 8]> {
     (0..N as u64).map(|i| i.to_le_bytes()).collect()
+}
+
+/// Hashing stage of `FmSketch::insert_batch` (without insertion into the
+/// sketch).
+#[bench]
+fn bench_tikv_fmsketch_hash_bytes_batch_only(b: &mut Bencher) {
+    let keys = gen_keys();
+    b.iter(|| {
+        let mut sink = 0u64;
+        let mut hashes: Vec<u64> = Vec::new();
+        for chunk in keys.chunks(BATCH_SIZE) {
+            hashes.reserve(chunk.len());
+            for k in chunk {
+                let mut hasher = Hasher128::with_seed(0);
+                hasher.write(&k[..]);
+                let h = hasher.finish();
+                sink ^= h;
+                hashes.push(h);
+            }
+            hashes.clear();
+        }
+        black_box(sink);
+    });
+}
+
+/// Try xxHash64 for the hashing stage of FmSketch.
+#[bench]
+fn bench_tikv_fmsketch_hash_bytes_only_xxh64(b: &mut Bencher) {
+    let keys = gen_keys();
+    b.iter(|| {
+        let mut sink = 0u64;
+        for k in &keys {
+            let h = xxh64(&k[..], 0);
+            sink ^= h;
+        }
+        black_box(sink);
+    });
+}
+
+/// Hashing stage of `FmSketch::insert_batch` (without insertion into the
+/// sketch) using xxHash64.
+#[bench]
+fn bench_tikv_fmsketch_hash_bytes_batch_only_xxh64(b: &mut Bencher) {
+    let keys = gen_keys();
+    b.iter(|| {
+        let mut sink = 0u64;
+        let mut hashes: Vec<u64> = Vec::new();
+        for chunk in keys.chunks(BATCH_SIZE) {
+            hashes.reserve(chunk.len());
+            for k in chunk {
+                let h = xxh64(&k[..], 0);
+                sink ^= h;
+                hashes.push(h);
+            }
+            hashes.clear();
+        }
+        black_box(sink);
+    });
 }
 
 #[bench]
