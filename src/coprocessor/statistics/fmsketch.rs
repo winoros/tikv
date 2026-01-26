@@ -74,16 +74,33 @@ impl FmSketch {
             hasher.write(v.as_ref());
             hashes.push(hasher.finish());
         }
-        for i in 0..hashes.len() {
-            self.insert_hash_value(hashes[i]);
-        }
+        self.insert_hash_values_batch(&hashes);
         hashes.clear();
         self.batch_hashes = hashes;
     }
 
     pub fn insert_hash_values_batch(&mut self, hash_vals: &[u64]) {
         for &hash_val in hash_vals {
-            self.insert_hash_value(hash_val);
+            // If the hashed value is already covered by the mask, we can skip it.
+            // This is because the number of trailing zeroes in the hashed value is less
+            // than the mask.
+            if (hash_val & self.mask) != 0 {
+                continue;
+            }
+            // Put the hashed value into the hashset.
+            self.hash_set.insert(hash_val);
+        }
+        // We track the unique hashed values level by level to ensure a minimum count of
+        // distinct values at each level. This way, the final estimation is less
+        // likely to be skewed by outliers.
+        while self.hash_set.len() > self.max_size {
+            // If the size of the hashset exceeds the maximum size, move the mask to the
+            // next level.
+            let mask = (self.mask << 1) | 1;
+            // Clean up the hashset by removing the hashed values with trailing zeroes less
+            // than the new mask.
+            self.hash_set.retain(|&x| x & mask == 0);
+            self.mask = mask;
         }
     }
 
