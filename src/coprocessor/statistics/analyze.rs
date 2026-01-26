@@ -207,6 +207,43 @@ impl<S: Snapshot, F: KvFormat> RowSampleBuilder<S, F> {
         let col_len = self.columns_info.len();
         let col_and_group_len = col_len + self.column_groups.len();
 
+        // Precompute which multi-column groups can be maintained incrementally while scanning
+        // columns. If a group's offsets are in ascending order, we can update its per-row hasher
+        // as we visit each column (also in ascending order), avoiding a second encoding pass for
+        // group collection.
+        let mut multi_group_pos: Vec<usize> = Vec::new();
+        let mut multi_groups_by_col: Vec<Vec<usize>> = vec![Vec::new(); col_len];
+        let mut group_is_incremental: Vec<bool> = vec![false; self.column_groups.len()];
+        for (group_offset, group) in self.column_groups.iter().enumerate() {
+            let offsets = group.get_column_offsets();
+            if offsets.len() <= 1 {
+                continue;
+            }
+            let mut prev: Option<usize> = None;
+            let mut sorted = true;
+            for &offset in offsets {
+                let idx = offset as usize;
+                if let Some(prev_idx) = prev {
+                    if idx < prev_idx {
+                        sorted = false;
+                        break;
+                    }
+                }
+                prev = Some(idx);
+            }
+            if !sorted {
+                continue;
+            }
+
+            group_is_incremental[group_offset] = true;
+            let local_group_idx = multi_group_pos.len();
+            multi_group_pos.push(col_len + group_offset);
+            for &offset in offsets {
+                let idx = offset as usize;
+                multi_groups_by_col[idx].push(local_group_idx);
+            }
+        }
+
         let mut is_drained = false;
         let mut collector = BernoulliRowSampleCollector::new(
             self.sample_rate,
@@ -220,7 +257,8 @@ impl<S: Snapshot, F: KvFormat> RowSampleBuilder<S, F> {
         let mut key_buf: Vec<u8> = Vec::new();
         let mut sample_row_idx_to_pos: Vec<Option<usize>> = Vec::new();
         let mut sample_row_memory_usage: Vec<usize> = Vec::new();
-        let mut group_hashers: Vec<Hasher128> = Vec::new();
+        let mut multi_group_hashers: Vec<Hasher128> = Vec::new();
+        let mut fallback_group_hashers: Vec<Hasher128> = Vec::new();
         let mut group_hash_vals: Vec<u64> = Vec::new();
         let mut col_hash_vals: Vec<u64> = Vec::new();
 
@@ -261,10 +299,18 @@ impl<S: Snapshot, F: KvFormat> RowSampleBuilder<S, F> {
                     }
                 }
 
+                let multi_group_count = multi_group_pos.len();
+                if multi_group_count > 0 {
+                    multi_group_hashers.clear();
+                    multi_group_hashers
+                        .resize_with(row_count * multi_group_count, || Hasher128::with_seed(0));
+                }
+
                 // Column-by-column stats collection.
                 for col_idx in 0..col_len {
                     let col_info = &self.columns_info[col_idx];
                     let is_string_like = col_info.as_accessor().is_string_like();
+                    let groups_for_col = multi_groups_by_col[col_idx].as_slice();
 
                     col_hash_vals.clear();
                     col_hash_vals.reserve(row_count);
@@ -291,20 +337,48 @@ impl<S: Snapshot, F: KvFormat> RowSampleBuilder<S, F> {
                             sample_row_memory_usage[sample_pos] += val_buf.len();
                         }
 
+                        if is_string_like {
+                            if val_buf[0] != NIL_FLAG {
+                                key_buf.clear();
+                                match_template_collator! {
+                                    TT, match col_info.as_accessor().collation()? {
+                                        Collation::TT => {
+                                            let mut mut_val = &val_buf[..];
+                                            let decoded_val = table::decode_col_value(&mut mut_val, &mut ctx, col_info)?;
+                                            TT::write_sort_key(&mut key_buf, &decoded_val.as_string()?.unwrap())?;
+                                        }
+                                    }
+                                };
+                            }
+                        }
+
+                        if !groups_for_col.is_empty() {
+                            let bytes_for_group = if is_string_like {
+                                if val_buf[0] == NIL_FLAG {
+                                    &val_buf[..]
+                                } else {
+                                    &key_buf[..]
+                                }
+                            } else {
+                                &val_buf[..]
+                            };
+                            for &local_group_idx in groups_for_col {
+                                multi_group_hashers[local_group_idx * row_count + row_idx]
+                                    .write(bytes_for_group);
+                            }
+                            if val_buf[0] != NIL_FLAG {
+                                let payload_size = val_buf.len() as i64 - 1;
+                                for &local_group_idx in groups_for_col {
+                                    collector.base.total_sizes[multi_group_pos[local_group_idx]] +=
+                                        payload_size;
+                                }
+                            }
+                        }
+
                         if val_buf[0] == NIL_FLAG {
                             continue;
                         }
                         if is_string_like {
-                            key_buf.clear();
-                            match_template_collator! {
-                                TT, match col_info.as_accessor().collation()? {
-                                    Collation::TT => {
-                                        let mut mut_val = &val_buf[..];
-                                        let decoded_val = table::decode_col_value(&mut mut_val, &mut ctx, col_info)?;
-                                        TT::write_sort_key(&mut key_buf, &decoded_val.as_string()?.unwrap())?;
-                                    }
-                                }
-                            };
                             col_hash_vals.push(murmurhash3_x64_128(&key_buf, 0).0);
                         } else {
                             col_hash_vals.push(murmurhash3_x64_128(&val_buf, 0).0);
@@ -313,16 +387,32 @@ impl<S: Snapshot, F: KvFormat> RowSampleBuilder<S, F> {
                     collector.base.fm_sketches[col_idx].insert_hash_values_batch(&col_hash_vals);
                 }
 
-                // Collect multi-column group stats group-by-group.
+                // Collect multi-column group stats from the incremental per-row hashers.
+                for (local_group_idx, &group_pos) in multi_group_pos.iter().enumerate() {
+                    group_hash_vals.clear();
+                    group_hash_vals.reserve(row_count);
+                    let base = local_group_idx * row_count;
+                    for row_idx in 0..row_count {
+                        group_hash_vals.push(multi_group_hashers[base + row_idx].finish());
+                    }
+                    collector.base.fm_sketches[group_pos]
+                        .insert_hash_values_batch(&group_hash_vals);
+                }
+
+                // Fallback for groups whose offsets are not sorted: keep the legacy group-by-group
+                // path (which re-encodes values). This should be rare in practice.
                 for (group_offset, group) in self.column_groups.iter().enumerate() {
+                    if group_is_incremental[group_offset] {
+                        continue;
+                    }
                     let offsets = group.get_column_offsets();
                     if offsets.len() <= 1 {
                         continue;
                     }
 
                     let group_pos = col_len + group_offset;
-                    group_hashers.clear();
-                    group_hashers.resize_with(row_count, || Hasher128::with_seed(0));
+                    fallback_group_hashers.clear();
+                    fallback_group_hashers.resize_with(row_count, || Hasher128::with_seed(0));
 
                     for &col_offset in offsets {
                         let col_idx = col_offset as usize;
@@ -343,7 +433,7 @@ impl<S: Snapshot, F: KvFormat> RowSampleBuilder<S, F> {
 
                             if is_string_like {
                                 if val_buf[0] == NIL_FLAG {
-                                    group_hashers[row_idx].write(&val_buf);
+                                    fallback_group_hashers[row_idx].write(&val_buf);
                                 } else {
                                     key_buf.clear();
                                     match_template_collator! {
@@ -355,17 +445,17 @@ impl<S: Snapshot, F: KvFormat> RowSampleBuilder<S, F> {
                                             }
                                         }
                                     };
-                                    group_hashers[row_idx].write(&key_buf);
+                                    fallback_group_hashers[row_idx].write(&key_buf);
                                 }
                             } else {
-                                group_hashers[row_idx].write(&val_buf);
+                                fallback_group_hashers[row_idx].write(&val_buf);
                             }
                         }
                     }
 
                     group_hash_vals.clear();
                     group_hash_vals.reserve(row_count);
-                    for hasher in &group_hashers {
+                    for hasher in &fallback_group_hashers {
                         group_hash_vals.push(hasher.finish());
                     }
                     collector.base.fm_sketches[group_pos]
@@ -1452,6 +1542,41 @@ mod benches {
         let col_len = fixture.columns_info.len();
         let col_and_group_len = col_len + fixture.column_groups.len();
 
+        // Same optimization as the production batch path: update hashers for sorted multi-column
+        // groups while scanning columns, to avoid re-encoding values for group collection.
+        let mut multi_group_pos: Vec<usize> = Vec::new();
+        let mut multi_groups_by_col: Vec<Vec<usize>> = vec![Vec::new(); col_len];
+        let mut group_is_incremental: Vec<bool> = vec![false; fixture.column_groups.len()];
+        for (group_offset, group) in fixture.column_groups.iter().enumerate() {
+            let offsets = group.get_column_offsets();
+            if offsets.len() <= 1 {
+                continue;
+            }
+            let mut prev: Option<usize> = None;
+            let mut sorted = true;
+            for &offset in offsets {
+                let idx = offset as usize;
+                if let Some(prev_idx) = prev {
+                    if idx < prev_idx {
+                        sorted = false;
+                        break;
+                    }
+                }
+                prev = Some(idx);
+            }
+            if !sorted {
+                continue;
+            }
+
+            group_is_incremental[group_offset] = true;
+            let local_group_idx = multi_group_pos.len();
+            multi_group_pos.push(col_len + group_offset);
+            for &offset in offsets {
+                let idx = offset as usize;
+                multi_groups_by_col[idx].push(local_group_idx);
+            }
+        }
+
         let mut collector = BernoulliRowSampleCollector::new(
             fixture.sample_rate,
             fixture.max_fm_sketch_size,
@@ -1464,7 +1589,8 @@ mod benches {
         let mut key_buf: Vec<u8> = Vec::new();
         let mut sample_row_idx_to_pos: Vec<Option<usize>> = Vec::new();
         let mut sample_row_memory_usage: Vec<usize> = Vec::new();
-        let mut group_hashers: Vec<Hasher128> = Vec::new();
+        let mut multi_group_hashers: Vec<Hasher128> = Vec::new();
+        let mut fallback_group_hashers: Vec<Hasher128> = Vec::new();
         let mut group_hash_vals: Vec<u64> = Vec::new();
         let mut col_hash_vals: Vec<u64> = Vec::new();
 
@@ -1489,9 +1615,17 @@ mod benches {
                 }
             }
 
+            let multi_group_count = multi_group_pos.len();
+            if multi_group_count > 0 {
+                multi_group_hashers.clear();
+                multi_group_hashers
+                    .resize_with(row_count * multi_group_count, || Hasher128::with_seed(0));
+            }
+
             for col_idx in 0..col_len {
                 let col_info = &fixture.columns_info[col_idx];
                 let is_string_like = col_info.as_accessor().is_string_like();
+                let groups_for_col = multi_groups_by_col[col_idx].as_slice();
 
                 col_hash_vals.clear();
                 col_hash_vals.reserve(row_count);
@@ -1512,23 +1646,50 @@ mod benches {
                         sample_row_memory_usage[sample_pos] += val_buf.len();
                     }
 
+                    if is_string_like {
+                        if val_buf[0] != NIL_FLAG {
+                            key_buf.clear();
+                            match_template_collator! {
+                                TT, match col_info.as_accessor().collation().unwrap() {
+                                    Collation::TT => {
+                                        let mut mut_val = &val_buf[..];
+                                        let decoded_val =
+                                            table::decode_col_value(&mut mut_val, &mut ctx, col_info)
+                                                .unwrap();
+                                        TT::write_sort_key(&mut key_buf, &decoded_val.as_string().unwrap().unwrap())
+                                            .unwrap();
+                                    }
+                                }
+                            };
+                        }
+                    }
+                    if !groups_for_col.is_empty() {
+                        let bytes_for_group = if is_string_like {
+                            if val_buf[0] == NIL_FLAG {
+                                &val_buf[..]
+                            } else {
+                                &key_buf[..]
+                            }
+                        } else {
+                            &val_buf[..]
+                        };
+                        for &local_group_idx in groups_for_col {
+                            multi_group_hashers[local_group_idx * row_count + row_idx]
+                                .write(bytes_for_group);
+                        }
+                        if val_buf[0] != NIL_FLAG {
+                            let payload_size = val_buf.len() as i64 - 1;
+                            for &local_group_idx in groups_for_col {
+                                collector.base.total_sizes[multi_group_pos[local_group_idx]] +=
+                                    payload_size;
+                            }
+                        }
+                    }
+
                     if val_buf[0] == NIL_FLAG {
                         continue;
                     }
                     if is_string_like {
-                        key_buf.clear();
-                        match_template_collator! {
-                            TT, match col_info.as_accessor().collation().unwrap() {
-                                Collation::TT => {
-                                    let mut mut_val = &val_buf[..];
-                                    let decoded_val =
-                                        table::decode_col_value(&mut mut_val, &mut ctx, col_info)
-                                            .unwrap();
-                                    TT::write_sort_key(&mut key_buf, &decoded_val.as_string().unwrap().unwrap())
-                                        .unwrap();
-                                }
-                            }
-                        };
                         col_hash_vals.push(murmurhash3_x64_128(&key_buf, 0).0);
                     } else {
                         col_hash_vals.push(murmurhash3_x64_128(&val_buf, 0).0);
@@ -1537,15 +1698,28 @@ mod benches {
                 collector.base.fm_sketches[col_idx].insert_hash_values_batch(&col_hash_vals);
             }
 
+            for (local_group_idx, &group_pos) in multi_group_pos.iter().enumerate() {
+                group_hash_vals.clear();
+                group_hash_vals.reserve(row_count);
+                let base = local_group_idx * row_count;
+                for row_idx in 0..row_count {
+                    group_hash_vals.push(multi_group_hashers[base + row_idx].finish());
+                }
+                collector.base.fm_sketches[group_pos].insert_hash_values_batch(&group_hash_vals);
+            }
+
             for (group_offset, group) in fixture.column_groups.iter().enumerate() {
+                if group_is_incremental[group_offset] {
+                    continue;
+                }
                 let offsets = group.get_column_offsets();
                 if offsets.len() <= 1 {
                     continue;
                 }
 
                 let group_pos = col_len + group_offset;
-                group_hashers.clear();
-                group_hashers.resize_with(row_count, || Hasher128::with_seed(0));
+                fallback_group_hashers.clear();
+                fallback_group_hashers.resize_with(row_count, || Hasher128::with_seed(0));
 
                 for &col_offset in offsets {
                     let col_idx = col_offset as usize;
@@ -1563,7 +1737,7 @@ mod benches {
 
                         if is_string_like {
                             if val_buf[0] == NIL_FLAG {
-                                group_hashers[row_idx].write(&val_buf);
+                                fallback_group_hashers[row_idx].write(&val_buf);
                             } else {
                                 key_buf.clear();
                                 match_template_collator! {
@@ -1578,17 +1752,17 @@ mod benches {
                                         }
                                     }
                                 };
-                                group_hashers[row_idx].write(&key_buf);
+                                fallback_group_hashers[row_idx].write(&key_buf);
                             }
                         } else {
-                            group_hashers[row_idx].write(&val_buf);
+                            fallback_group_hashers[row_idx].write(&val_buf);
                         }
                     }
                 }
 
                 group_hash_vals.clear();
                 group_hash_vals.reserve(row_count);
-                for hasher in &group_hashers {
+                for hasher in &fallback_group_hashers {
                     group_hash_vals.push(hasher.finish());
                 }
                 collector.base.fm_sketches[group_pos].insert_hash_values_batch(&group_hash_vals);
