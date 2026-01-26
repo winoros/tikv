@@ -4,7 +4,7 @@ use std::{cmp::Reverse, collections::BinaryHeap, hash::Hasher, mem, sync::Arc};
 
 use api_version::KvFormat;
 use kvproto::coprocessor::KeyRange;
-use mur3::Hasher128;
+use mur3::{Hasher128, murmurhash3_x64_128};
 use rand::{Rng, rngs::StdRng};
 use tidb_query_datatype::{
     FieldTypeAccessor,
@@ -94,6 +94,12 @@ impl<S: Snapshot, F: KvFormat> RowSampleBuilder<S, F> {
 
     pub(crate) async fn collect_column_stats(&mut self) -> Result<AnalyzeSamplingResult> {
         use tidb_query_datatype::{codec::collation::Collator, match_template_collator};
+
+        if self.max_sample_size == 0 {
+            return self
+                .collect_column_stats_by_batch_with_bernoulli_sampling()
+                .await;
+        }
 
         let mut is_drained = false;
         let mut collector = self.new_collector();
@@ -191,6 +197,221 @@ impl<S: Snapshot, F: KvFormat> RowSampleBuilder<S, F> {
                 collector.mut_base().total_sizes[col_pos];
         }
         Ok(AnalyzeSamplingResult::new(collector))
+    }
+
+    async fn collect_column_stats_by_batch_with_bernoulli_sampling(
+        &mut self,
+    ) -> Result<AnalyzeSamplingResult> {
+        use tidb_query_datatype::{codec::collation::Collator, match_template_collator};
+
+        let col_len = self.columns_info.len();
+        let col_and_group_len = col_len + self.column_groups.len();
+
+        let mut is_drained = false;
+        let mut collector = BernoulliRowSampleCollector::new(
+            self.sample_rate,
+            self.max_fm_sketch_size,
+            col_and_group_len,
+        );
+        let mut ctx = EvalContext::default();
+
+        // Reused scratch buffers to reduce per-batch allocations.
+        let mut val_buf: Vec<u8> = Vec::new();
+        let mut key_buf: Vec<u8> = Vec::new();
+        let mut sample_row_idx_to_pos: Vec<Option<usize>> = Vec::new();
+        let mut sample_row_memory_usage: Vec<usize> = Vec::new();
+        let mut group_hashers: Vec<Hasher128> = Vec::new();
+        let mut group_hash_vals: Vec<u64> = Vec::new();
+        let mut col_hash_vals: Vec<u64> = Vec::new();
+
+        while !is_drained {
+            let mut sample = self.quota_limiter.new_sample(!self.is_auto_analyze);
+            let mut read_size: usize = 0;
+            {
+                let result = {
+                    let (duration, res) = sample
+                        .observe_cpu_async(self.data.next_batch(BATCH_MAX_SIZE))
+                        .await;
+                    sample.add_cpu_time(duration);
+                    res
+                };
+                let _guard = sample.observe_cpu();
+                is_drained = result.is_drained?.stop();
+
+                let columns_slice = result.physical_columns.as_slice();
+                let logical_rows = result.logical_rows.as_slice();
+                let row_count = logical_rows.len();
+
+                // Count rows once per batch.
+                collector.base.count += row_count as u64;
+
+                // Pre-select sampled rows (one RNG call per row, same as the legacy row-by-row
+                // path) and pre-allocate the sample containers.
+                let start_sample_pos = collector.samples.len();
+                sample_row_idx_to_pos.clear();
+                sample_row_idx_to_pos.resize(row_count, None);
+                sample_row_memory_usage.clear();
+                for row_idx in 0..row_count {
+                    let cur_rng = collector.base.rng.gen_range(0.0, 1.0);
+                    if cur_rng < collector.sample_rate {
+                        let local_pos = collector.samples.len() - start_sample_pos;
+                        sample_row_idx_to_pos[row_idx] = Some(local_pos);
+                        collector.samples.push(Vec::with_capacity(col_len));
+                        sample_row_memory_usage.push(0);
+                    }
+                }
+
+                // Column-by-column stats collection.
+                for col_idx in 0..col_len {
+                    let col_info = &self.columns_info[col_idx];
+                    let is_string_like = col_info.as_accessor().is_string_like();
+
+                    col_hash_vals.clear();
+                    col_hash_vals.reserve(row_count);
+                    for (row_idx, logical_row) in logical_rows.iter().enumerate() {
+                        val_buf.clear();
+                        columns_slice[col_idx].encode(
+                            *logical_row,
+                            col_info,
+                            &mut ctx,
+                            &mut val_buf,
+                        )?;
+                        read_size += val_buf.len();
+
+                        if val_buf[0] == NIL_FLAG {
+                            collector.base.null_count[col_idx] += 1;
+                        } else {
+                            collector.base.total_sizes[col_idx] += val_buf.len() as i64 - 1;
+                        }
+
+                        if let Some(sample_pos) = sample_row_idx_to_pos[row_idx] {
+                            collector.samples[start_sample_pos + sample_pos].push(val_buf.clone());
+                            // `Vec::clone()` uses `len` as its capacity, so this is consistent
+                            // with the legacy row-by-row accounting (`capacity()` on the clone).
+                            sample_row_memory_usage[sample_pos] += val_buf.len();
+                        }
+
+                        if val_buf[0] == NIL_FLAG {
+                            continue;
+                        }
+                        if is_string_like {
+                            key_buf.clear();
+                            match_template_collator! {
+                                TT, match col_info.as_accessor().collation()? {
+                                    Collation::TT => {
+                                        let mut mut_val = &val_buf[..];
+                                        let decoded_val = table::decode_col_value(&mut mut_val, &mut ctx, col_info)?;
+                                        TT::write_sort_key(&mut key_buf, &decoded_val.as_string()?.unwrap())?;
+                                    }
+                                }
+                            };
+                            col_hash_vals.push(murmurhash3_x64_128(&key_buf, 0).0);
+                        } else {
+                            col_hash_vals.push(murmurhash3_x64_128(&val_buf, 0).0);
+                        }
+                    }
+                    collector.base.fm_sketches[col_idx].insert_hash_values_batch(&col_hash_vals);
+                }
+
+                // Collect multi-column group stats group-by-group.
+                for (group_offset, group) in self.column_groups.iter().enumerate() {
+                    let offsets = group.get_column_offsets();
+                    if offsets.len() <= 1 {
+                        continue;
+                    }
+
+                    let group_pos = col_len + group_offset;
+                    group_hashers.clear();
+                    group_hashers.resize_with(row_count, || Hasher128::with_seed(0));
+
+                    for &col_offset in offsets {
+                        let col_idx = col_offset as usize;
+                        let col_info = &self.columns_info[col_idx];
+                        let is_string_like = col_info.as_accessor().is_string_like();
+
+                        for (row_idx, logical_row) in logical_rows.iter().enumerate() {
+                            val_buf.clear();
+                            columns_slice[col_idx].encode(
+                                *logical_row,
+                                col_info,
+                                &mut ctx,
+                                &mut val_buf,
+                            )?;
+                            if val_buf[0] != NIL_FLAG {
+                                collector.base.total_sizes[group_pos] += val_buf.len() as i64 - 1;
+                            }
+
+                            if is_string_like {
+                                if val_buf[0] == NIL_FLAG {
+                                    group_hashers[row_idx].write(&val_buf);
+                                } else {
+                                    key_buf.clear();
+                                    match_template_collator! {
+                                        TT, match col_info.as_accessor().collation()? {
+                                            Collation::TT => {
+                                                let mut mut_val = &val_buf[..];
+                                                let decoded_val = table::decode_col_value(&mut mut_val, &mut ctx, col_info)?;
+                                                TT::write_sort_key(&mut key_buf, &decoded_val.as_string()?.unwrap())?;
+                                            }
+                                        }
+                                    };
+                                    group_hashers[row_idx].write(&key_buf);
+                                }
+                            } else {
+                                group_hashers[row_idx].write(&val_buf);
+                            }
+                        }
+                    }
+
+                    group_hash_vals.clear();
+                    group_hash_vals.reserve(row_count);
+                    for hasher in &group_hashers {
+                        group_hash_vals.push(hasher.finish());
+                    }
+                    collector.base.fm_sketches[group_pos]
+                        .insert_hash_values_batch(&group_hash_vals);
+                }
+
+                // Update memory usage accounting once for all newly appended samples.
+                collector.base.memory_usage += sample_row_memory_usage.iter().sum::<usize>();
+                collector.base.report_memory_usage(false);
+            }
+
+            sample.add_read_bytes(read_size);
+            // Don't let analyze bandwidth limit the quota limiter, this is already limited
+            // in rate limiter.
+            let quota_delay = {
+                if !self.is_auto_analyze {
+                    self.quota_limiter.consume_sample(sample, true).await
+                } else {
+                    self.quota_limiter.consume_sample(sample, false).await
+                }
+            };
+
+            if !quota_delay.is_zero() {
+                NON_TXN_COMMAND_THROTTLE_TIME_COUNTER_VEC_STATIC
+                    .get(ThrottleType::analyze_full_sampling)
+                    .inc_by(quota_delay.as_micros() as u64);
+            }
+        }
+
+        for i in 0..self.column_groups.len() {
+            let offsets = self.column_groups[i].get_column_offsets();
+            if offsets.len() != 1 {
+                continue;
+            }
+            // For the single-column group, its fm_sketch is the same as that of the
+            // corresponding column. Hence, we don't maintain its fm_sketch in
+            // collect_column_group. We just copy the corresponding column's fm_sketch after
+            // iterating all rows. Also, we can directly copy total_size and null_count.
+            let col_pos = offsets[0] as usize;
+            let col_group_pos = self.columns_info.len() + i;
+            collector.base.fm_sketches[col_group_pos] = collector.base.fm_sketches[col_pos].clone();
+            collector.base.null_count[col_group_pos] = collector.base.null_count[col_pos];
+            collector.base.total_sizes[col_group_pos] = collector.base.total_sizes[col_pos];
+        }
+
+        Ok(AnalyzeSamplingResult::new(Box::new(collector)))
     }
 }
 
@@ -1060,6 +1281,7 @@ mod tests {
 
 #[cfg(test)]
 mod benches {
+    use rand::SeedableRng;
     use tidb_query_datatype::{
         EvalType, FieldTypeTp,
         codec::{
@@ -1120,6 +1342,369 @@ mod benches {
         (column_vals, collation_key_vals, columns_info, column_groups)
     }
 
+    struct ColumnStatsBenchBatch {
+        physical_columns: tidb_query_datatype::codec::batch::LazyBatchColumnVec,
+        logical_rows: Vec<usize>,
+    }
+
+    struct ColumnStatsBenchFixture {
+        columns_info: Vec<tipb::ColumnInfo>,
+        column_groups: Vec<tipb::AnalyzeColumnGroup>,
+        batches: Vec<ColumnStatsBenchBatch>,
+        sample_rate: f64,
+        max_fm_sketch_size: usize,
+    }
+
+    fn prepare_column_stats_bench_fixture(
+        row_count: usize,
+        include_column_groups: bool,
+    ) -> ColumnStatsBenchFixture {
+        let mut columns_info = Vec::with_capacity(3);
+
+        let mut col_i0 = tipb::ColumnInfo::default();
+        col_i0.set_column_id(1);
+        col_i0.as_mut_accessor().set_tp(FieldTypeTp::LongLong);
+        columns_info.push(col_i0);
+
+        let mut col_s1 = tipb::ColumnInfo::default();
+        col_s1.set_column_id(2);
+        col_s1.as_mut_accessor().set_tp(FieldTypeTp::VarChar);
+        col_s1
+            .as_mut_accessor()
+            .set_collation(Collation::Utf8Mb4GeneralCi);
+        columns_info.push(col_s1);
+
+        let mut col_i2 = tipb::ColumnInfo::default();
+        col_i2.set_column_id(3);
+        col_i2.as_mut_accessor().set_tp(FieldTypeTp::LongLong);
+        columns_info.push(col_i2);
+
+        let column_groups = if include_column_groups {
+            let mut column_groups = Vec::with_capacity(2);
+            {
+                let mut g = tipb::AnalyzeColumnGroup::default();
+                g.set_column_offsets(vec![0, 1]);
+                g.set_prefix_lengths(vec![-1, -1]);
+                column_groups.push(g);
+            }
+            {
+                let mut g = tipb::AnalyzeColumnGroup::default();
+                g.set_column_offsets(vec![1]);
+                g.set_prefix_lengths(vec![-1]);
+                column_groups.push(g);
+            }
+            column_groups
+        } else {
+            Vec::new()
+        };
+
+        let batch_size = tidb_query_expr::BATCH_MAX_SIZE;
+        let mut batches = Vec::with_capacity((row_count + batch_size - 1) / batch_size);
+        for batch_start in (0..row_count).step_by(batch_size) {
+            let batch_end = (batch_start + batch_size).min(row_count);
+            let len = batch_end - batch_start;
+
+            let mut col0 = LazyBatchColumn::decoded_with_capacity_and_tp(len, EvalType::Int);
+            let mut col1 = LazyBatchColumn::decoded_with_capacity_and_tp(len, EvalType::Bytes);
+            let mut col2 = LazyBatchColumn::decoded_with_capacity_and_tp(len, EvalType::Int);
+            for row_id in batch_start..batch_end {
+                let v = row_id as i64;
+                if row_id % 97 == 0 {
+                    col0.mut_decoded().push_int(None);
+                } else {
+                    col0.mut_decoded().push_int(Some(v));
+                }
+
+                if row_id % 131 == 0 {
+                    col1.mut_decoded().push_bytes(None);
+                } else {
+                    let s = format!("abC-{v:08}-你好-xyZ");
+                    col1.mut_decoded().push_bytes(Some(s.into_bytes()));
+                }
+
+                if row_id % 89 == 0 {
+                    col2.mut_decoded().push_int(None);
+                } else {
+                    col2.mut_decoded().push_int(Some(v.wrapping_mul(3)));
+                }
+            }
+
+            let physical_columns = vec![col0, col1, col2].into();
+            let logical_rows = (0..len).collect();
+            batches.push(ColumnStatsBenchBatch {
+                physical_columns,
+                logical_rows,
+            });
+        }
+
+        ColumnStatsBenchFixture {
+            columns_info,
+            column_groups,
+            batches,
+            sample_rate: 0.05,
+            max_fm_sketch_size: 1000,
+        }
+    }
+
+    fn collect_column_stats_by_batch_bench(fixture: &ColumnStatsBenchFixture) -> u64 {
+        use tidb_query_datatype::{codec::collation::Collator, match_template_collator};
+
+        let col_len = fixture.columns_info.len();
+        let col_and_group_len = col_len + fixture.column_groups.len();
+
+        let mut collector = BernoulliRowSampleCollector::new(
+            fixture.sample_rate,
+            fixture.max_fm_sketch_size,
+            col_and_group_len,
+        );
+        collector.base.rng = StdRng::seed_from_u64(0);
+        let mut ctx = EvalContext::default();
+
+        let mut val_buf: Vec<u8> = Vec::new();
+        let mut key_buf: Vec<u8> = Vec::new();
+        let mut sample_row_idx_to_pos: Vec<Option<usize>> = Vec::new();
+        let mut sample_row_memory_usage: Vec<usize> = Vec::new();
+        let mut group_hashers: Vec<Hasher128> = Vec::new();
+        let mut group_hash_vals: Vec<u64> = Vec::new();
+        let mut col_hash_vals: Vec<u64> = Vec::new();
+
+        for batch in &fixture.batches {
+            let columns_slice = batch.physical_columns.as_slice();
+            let logical_rows = batch.logical_rows.as_slice();
+            let row_count = logical_rows.len();
+
+            collector.base.count += row_count as u64;
+
+            let start_sample_pos = collector.samples.len();
+            sample_row_idx_to_pos.clear();
+            sample_row_idx_to_pos.resize(row_count, None);
+            sample_row_memory_usage.clear();
+            for row_idx in 0..row_count {
+                let cur_rng = collector.base.rng.gen_range(0.0, 1.0);
+                if cur_rng < collector.sample_rate {
+                    let local_pos = collector.samples.len() - start_sample_pos;
+                    sample_row_idx_to_pos[row_idx] = Some(local_pos);
+                    collector.samples.push(Vec::with_capacity(col_len));
+                    sample_row_memory_usage.push(0);
+                }
+            }
+
+            for col_idx in 0..col_len {
+                let col_info = &fixture.columns_info[col_idx];
+                let is_string_like = col_info.as_accessor().is_string_like();
+
+                col_hash_vals.clear();
+                col_hash_vals.reserve(row_count);
+                for (row_idx, logical_row) in logical_rows.iter().enumerate() {
+                    val_buf.clear();
+                    columns_slice[col_idx]
+                        .encode(*logical_row, col_info, &mut ctx, &mut val_buf)
+                        .unwrap();
+
+                    if val_buf[0] == NIL_FLAG {
+                        collector.base.null_count[col_idx] += 1;
+                    } else {
+                        collector.base.total_sizes[col_idx] += val_buf.len() as i64 - 1;
+                    }
+
+                    if let Some(sample_pos) = sample_row_idx_to_pos[row_idx] {
+                        collector.samples[start_sample_pos + sample_pos].push(val_buf.clone());
+                        sample_row_memory_usage[sample_pos] += val_buf.len();
+                    }
+
+                    if val_buf[0] == NIL_FLAG {
+                        continue;
+                    }
+                    if is_string_like {
+                        key_buf.clear();
+                        match_template_collator! {
+                            TT, match col_info.as_accessor().collation().unwrap() {
+                                Collation::TT => {
+                                    let mut mut_val = &val_buf[..];
+                                    let decoded_val =
+                                        table::decode_col_value(&mut mut_val, &mut ctx, col_info)
+                                            .unwrap();
+                                    TT::write_sort_key(&mut key_buf, &decoded_val.as_string().unwrap().unwrap())
+                                        .unwrap();
+                                }
+                            }
+                        };
+                        col_hash_vals.push(murmurhash3_x64_128(&key_buf, 0).0);
+                    } else {
+                        col_hash_vals.push(murmurhash3_x64_128(&val_buf, 0).0);
+                    }
+                }
+                collector.base.fm_sketches[col_idx].insert_hash_values_batch(&col_hash_vals);
+            }
+
+            for (group_offset, group) in fixture.column_groups.iter().enumerate() {
+                let offsets = group.get_column_offsets();
+                if offsets.len() <= 1 {
+                    continue;
+                }
+
+                let group_pos = col_len + group_offset;
+                group_hashers.clear();
+                group_hashers.resize_with(row_count, || Hasher128::with_seed(0));
+
+                for &col_offset in offsets {
+                    let col_idx = col_offset as usize;
+                    let col_info = &fixture.columns_info[col_idx];
+                    let is_string_like = col_info.as_accessor().is_string_like();
+
+                    for (row_idx, logical_row) in logical_rows.iter().enumerate() {
+                        val_buf.clear();
+                        columns_slice[col_idx]
+                            .encode(*logical_row, col_info, &mut ctx, &mut val_buf)
+                            .unwrap();
+                        if val_buf[0] != NIL_FLAG {
+                            collector.base.total_sizes[group_pos] += val_buf.len() as i64 - 1;
+                        }
+
+                        if is_string_like {
+                            if val_buf[0] == NIL_FLAG {
+                                group_hashers[row_idx].write(&val_buf);
+                            } else {
+                                key_buf.clear();
+                                match_template_collator! {
+                                    TT, match col_info.as_accessor().collation().unwrap() {
+                                        Collation::TT => {
+                                            let mut mut_val = &val_buf[..];
+                                            let decoded_val =
+                                                table::decode_col_value(&mut mut_val, &mut ctx, col_info)
+                                                    .unwrap();
+                                            TT::write_sort_key(&mut key_buf, &decoded_val.as_string().unwrap().unwrap())
+                                                .unwrap();
+                                        }
+                                    }
+                                };
+                                group_hashers[row_idx].write(&key_buf);
+                            }
+                        } else {
+                            group_hashers[row_idx].write(&val_buf);
+                        }
+                    }
+                }
+
+                group_hash_vals.clear();
+                group_hash_vals.reserve(row_count);
+                for hasher in &group_hashers {
+                    group_hash_vals.push(hasher.finish());
+                }
+                collector.base.fm_sketches[group_pos].insert_hash_values_batch(&group_hash_vals);
+            }
+
+            collector.base.memory_usage += sample_row_memory_usage.iter().sum::<usize>();
+            collector.base.report_memory_usage(false);
+        }
+
+        for (i, group) in fixture.column_groups.iter().enumerate() {
+            let offsets = group.get_column_offsets();
+            if offsets.len() != 1 {
+                continue;
+            }
+            let col_pos = offsets[0] as usize;
+            let group_pos = col_len + i;
+            let base = &mut collector.base;
+            let fm = base.fm_sketches[col_pos].clone();
+            base.fm_sketches[group_pos] = fm;
+            let null_count = base.null_count[col_pos];
+            base.null_count[group_pos] = null_count;
+            let total_size = base.total_sizes[col_pos];
+            base.total_sizes[group_pos] = total_size;
+        }
+
+        collector.base.count ^ collector.base.memory_usage as u64
+    }
+
+    fn collect_column_stats_row_by_row_bench(fixture: &ColumnStatsBenchFixture) -> u64 {
+        use tidb_query_datatype::{codec::collation::Collator, match_template_collator};
+
+        let col_len = fixture.columns_info.len();
+        let col_and_group_len = col_len + fixture.column_groups.len();
+
+        let mut collector: Box<dyn RowSampleCollector> =
+            Box::new(BernoulliRowSampleCollector::new(
+                fixture.sample_rate,
+                fixture.max_fm_sketch_size,
+                col_and_group_len,
+            ));
+        collector.mut_base().rng = StdRng::seed_from_u64(0);
+        let mut ctx = EvalContext::default();
+
+        let mut column_vals: Vec<Vec<u8>> = vec![vec![]; col_len];
+        let mut collation_key_vals: Vec<Vec<u8>> = vec![vec![]; col_len];
+
+        for batch in &fixture.batches {
+            let columns_slice = batch.physical_columns.as_slice();
+            for logical_row in &batch.logical_rows {
+                for i in 0..col_len {
+                    column_vals[i].clear();
+                    collation_key_vals[i].clear();
+                    columns_slice[i]
+                        .encode(
+                            *logical_row,
+                            &fixture.columns_info[i],
+                            &mut ctx,
+                            &mut column_vals[i],
+                        )
+                        .unwrap();
+                    if fixture.columns_info[i].as_accessor().is_string_like() {
+                        match_template_collator! {
+                            TT, match fixture.columns_info[i].as_accessor().collation().unwrap() {
+                                Collation::TT => {
+                                    let mut mut_val = &column_vals[i][..];
+                                    let decoded_val = table::decode_col_value(
+                                        &mut mut_val,
+                                        &mut ctx,
+                                        &fixture.columns_info[i],
+                                    )
+                                    .unwrap();
+                                    if decoded_val == Datum::Null {
+                                        collation_key_vals[i].clone_from(&column_vals[i]);
+                                    } else {
+                                        TT::write_sort_key(
+                                            &mut collation_key_vals[i],
+                                            &decoded_val.as_string().unwrap().unwrap(),
+                                        )
+                                        .unwrap();
+                                    }
+                                }
+                            }
+                        };
+                    }
+                }
+
+                collector.mut_base().count += 1;
+                collector.collect_column_group(
+                    &column_vals,
+                    &collation_key_vals,
+                    &fixture.columns_info,
+                    &fixture.column_groups,
+                );
+                collector.collect_column(&column_vals, &collation_key_vals, &fixture.columns_info);
+            }
+        }
+
+        for (i, group) in fixture.column_groups.iter().enumerate() {
+            let offsets = group.get_column_offsets();
+            if offsets.len() != 1 {
+                continue;
+            }
+            let col_pos = offsets[0] as usize;
+            let group_pos = col_len + i;
+            let base = collector.mut_base();
+            let fm = base.fm_sketches[col_pos].clone();
+            base.fm_sketches[group_pos] = fm;
+            let null_count = base.null_count[col_pos];
+            base.null_count[group_pos] = null_count;
+            let total_size = base.total_sizes[col_pos];
+            base.total_sizes[group_pos] = total_size;
+        }
+
+        collector.mut_base().count ^ collector.get_memory_usage() as u64
+    }
+
     #[bench]
     fn bench_collect_column(b: &mut test::Bencher) {
         let mut collector = BaseRowSampleCollector::new(10000, 4);
@@ -1140,6 +1725,46 @@ mod benches {
                 &columns_info,
                 &column_groups,
             );
+        })
+    }
+
+    #[bench]
+    fn bench_collect_column_stats_by_batch_with_bernoulli_sampling(b: &mut test::Bencher) {
+        let fixture = prepare_column_stats_bench_fixture(100_000, true);
+        b.iter(|| {
+            let res = collect_column_stats_by_batch_bench(test::black_box(&fixture));
+            test::black_box(res);
+        })
+    }
+
+    #[bench]
+    fn bench_collect_column_stats_row_by_row_with_bernoulli_sampling(b: &mut test::Bencher) {
+        let fixture = prepare_column_stats_bench_fixture(100_000, true);
+        b.iter(|| {
+            let res = collect_column_stats_row_by_row_bench(test::black_box(&fixture));
+            test::black_box(res);
+        })
+    }
+
+    #[bench]
+    fn bench_collect_column_stats_by_batch_with_bernoulli_sampling_no_groups(
+        b: &mut test::Bencher,
+    ) {
+        let fixture = prepare_column_stats_bench_fixture(100_000, false);
+        b.iter(|| {
+            let res = collect_column_stats_by_batch_bench(test::black_box(&fixture));
+            test::black_box(res);
+        })
+    }
+
+    #[bench]
+    fn bench_collect_column_stats_row_by_row_with_bernoulli_sampling_no_groups(
+        b: &mut test::Bencher,
+    ) {
+        let fixture = prepare_column_stats_bench_fixture(100_000, false);
+        b.iter(|| {
+            let res = collect_column_stats_row_by_row_bench(test::black_box(&fixture));
+            test::black_box(res);
         })
     }
 }
