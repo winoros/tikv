@@ -190,7 +190,7 @@ yatp = { workspace = true }
 [dev-dependencies]
 api_version = { workspace = true, features = ["testexport"] }
 engine_test = { workspace = true }
-example_coprocessor_plugin = { workspace = true }                              # must, used for testing coprocessor plugin
+example_coprocessor_plugin = { workspace = true, features = ["no_global_allocator"] } # must, used for testing coprocessor plugin
 hyper-openssl = "0.9"
 panic_hook = { workspace = true }
 raftstore = { workspace = true, features = ["testexport"] }

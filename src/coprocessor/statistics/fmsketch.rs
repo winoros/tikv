@@ -40,6 +40,7 @@ pub struct FmSketch {
     max_size: usize,
     /// A set to store unique hashed values.
     hash_set: HashSet<u64>,
+    batch_hashes: Vec<u64>,
 }
 
 impl FmSketch {
@@ -49,12 +50,54 @@ impl FmSketch {
             mask: 0,
             max_size,
             hash_set: HashSet::with_capacity_and_hasher(max_size + 1, Default::default()),
+            batch_hashes: Vec::new(),
         }
     }
 
     pub fn insert(&mut self, bytes: &[u8]) {
         let hash = murmurhash3_x64_128(bytes, 0).0;
         self.insert_hash_value(hash);
+    }
+
+    /// Inserts a batch of values.
+    ///
+    /// Hash values are computed for the whole batch first, then inserted one by
+    /// one.
+    pub fn insert_batch<T: AsRef<[u8]>>(&mut self, values: &[T]) {
+        let mut hashes = std::mem::take(&mut self.batch_hashes);
+        hashes.reserve(values.len());
+        for v in values {
+            let hash = murmurhash3_x64_128(v.as_ref(), 0).0;
+            hashes.push(hash);
+        }
+        self.insert_hash_values_batch(&hashes);
+        hashes.clear();
+        self.batch_hashes = hashes;
+    }
+
+    pub fn insert_hash_values_batch(&mut self, hash_vals: &[u64]) {
+        for &hash_val in hash_vals {
+            // If the hashed value is already covered by the mask, we can skip it.
+            // This is because the number of trailing zeroes in the hashed value is less
+            // than the mask.
+            if (hash_val & self.mask) != 0 {
+                continue;
+            }
+            // Put the hashed value into the hashset.
+            self.hash_set.insert(hash_val);
+        }
+        // We track the unique hashed values level by level to ensure a minimum count of
+        // distinct values at each level. This way, the final estimation is less
+        // likely to be skewed by outliers.
+        while self.hash_set.len() > self.max_size {
+            // If the size of the hashset exceeds the maximum size, move the mask to the
+            // next level.
+            let mask = (self.mask << 1) | 1;
+            // Clean up the hashset by removing the hashed values with trailing zeroes less
+            // than the new mask.
+            self.hash_set.retain(|&x| x & mask == 0);
+            self.mask = mask;
+        }
     }
 
     pub fn insert_hash_value(&mut self, hash_val: u64) {
@@ -185,5 +228,26 @@ mod tests {
         assert_eq!(sketch.hash_set.len(), max_size);
         sketch.insert_hash_value(4);
         assert_eq!(sketch.hash_set.len(), max_size);
+    }
+
+    #[test]
+    fn test_sketch_batch_insert_equivalent() {
+        const BATCH_SIZE: usize = 256;
+
+        let max_size = 64;
+        let n = 10_000u64;
+        let keys: Vec<[u8; 8]> = (0..n).map(|i| i.to_le_bytes()).collect();
+
+        let mut fm1 = FmSketch::new(max_size);
+        for k in &keys {
+            fm1.insert(k);
+        }
+
+        let mut fm2 = FmSketch::new(max_size);
+        for chunk in keys.chunks(BATCH_SIZE) {
+            fm2.insert_batch(chunk);
+        }
+
+        assert_eq!(fm1.ndv(), fm2.ndv());
     }
 }

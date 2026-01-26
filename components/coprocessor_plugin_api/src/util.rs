@@ -104,7 +104,7 @@ macro_rules! declare_plugin {
     };
     ($plugin_name:expr, $plugin_version:expr, $plugin_ctor:expr) => {
         #[cfg(not(test))]
-        #[global_allocator]
+        #[cfg_attr(not(feature = "no_global_allocator"), global_allocator)]
         static HOST_ALLOCATOR: $crate::allocator::HostAllocator =
             $crate::allocator::HostAllocator::new();
 
